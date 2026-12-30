@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#10182e">
 <meta name="color-scheme" content="dark">
 <title>眠り帖 — 90分の波で起きる、眠りの記録帖</title>
-<meta name="description" content="今から寝る・起きたい時刻から90分サイクルの候補を出す眠り帖。睡眠記録、直近14日のグラフ、連続日数と位6段階つき。">
+<meta name="description" content="今から寝る・起きたい時刻から90分サイクルの候補を出す眠り帖。睡眠記録、直近14日のグラフ、自分の波と週末のずれの分析、連続日数と位6段階つき。">
 <style>
 :root{
   --night:#10182e; --surface:#182238; --surface2:#1f2c47; --line:#3a4a6e;
@@ -85,6 +85,10 @@ ul.recent li{display:flex;gap:10px;align-items:center;flex-wrap:wrap;background:
 ul.recent .grow{flex:1;min-width:180px}
 ul.recent .memo{color:var(--muted);font-size:13px}
 .empty-note{color:var(--muted)}
+.wave{margin-top:14px;background:var(--gold-soft);border:1px solid var(--gold);border-radius:12px;padding:14px 16px}
+.wave h3{margin:0 0 4px;font-size:16px;color:var(--gold)}
+.wave p{margin:0;color:var(--moon)}
+.wave .hint{color:var(--muted);font-size:13px;margin-top:4px}
 .rankbar{height:12px;border-radius:6px;background:var(--night);border:1px solid var(--line);overflow:hidden;margin-top:8px}
 .rankbar i{display:block;height:100%;background:var(--gold);transition:width .3s}
 footer{max-width:1080px;margin:0 auto;padding:0 20px 40px;color:var(--muted);font-size:13px}
@@ -149,6 +153,7 @@ footer a{color:var(--gold);display:inline-flex;align-items:center;min-height:48p
     <div class="stats" id="stats"></div>
     <div class="bars" id="bars" aria-label="直近14日の睡眠時間グラフ"></div>
     <p class="sub" style="margin-top:8px">棒は直近14日、金色は目標達成、破線は目標。空の日は枠だけ表示します。</p>
+    <div class="wave" id="waveNote" aria-live="polite"></div>
     <div class="row" style="margin-top:6px">
       <div class="field"><label for="goalSel">目標の睡眠</label>
         <select id="goalSel">
@@ -261,9 +266,11 @@ function renderCands(){
   list.forEach((c,i)=>{
     const b=document.createElement("button");b.type="button";b.className="cand";
     const shown=mode==="now"?c.wake:c.bed;
+    const best=analyzeRecords(state.records).best;
+    const personal=!!best&&Math.abs(c.cycles*CYCLE-(best.lo+15))<=45;
     const recommended=c.cycles===5;
     b.setAttribute("aria-pressed",String(plan.bed===((c.bed%1440)+1440)%1440&&plan.wake===((c.wake%1440)+1440)%1440));
-    b.innerHTML='<span class="tag">'+(recommended?"おすすめの波":"")+'</span>'+
+    b.innerHTML='<span class="tag">'+(personal?"あなたの波に近い":recommended?"おすすめの波":"")+'</span>'+
       '<span class="t">'+fmtMin(shown)+'</span>'+
       '<span class="m">'+c.cycles+'回の波・'+fmtDur(c.cycles*CYCLE)+'</span>';
     b.addEventListener("click",()=>{
@@ -309,6 +316,62 @@ function streak(){
   if(!state.records[dateKey(d)])d.setDate(d.getDate()-1);
   while(state.records[dateKey(d)]){n++;d.setDate(d.getDate()-1)}
   return n;
+}
+function circMean(mins){
+  if(!mins.length)return null;
+  let x=0,y=0;
+  for(const m of mins){const a=m/1440*Math.PI*2;x+=Math.cos(a);y+=Math.sin(a)}
+  if(Math.hypot(x,y)<1e-9)return null;
+  return ((Math.atan2(y,x)/(Math.PI*2)*1440)%1440+1440)%1440;
+}
+function circDiff(a,b){let d=Math.abs(a-b)%1440;return d>720?1440-d:d}
+function analyzeRecords(records){
+  const keys=Object.keys(records).sort();
+  const bins=new Map(),weekdayMid=[],weekendMid=[],cycleSamples=[];
+  for(const k of keys){
+    const r=records[k],bed=parseTime(r.bed),wake=parseTime(r.wake);
+    if(bed===null||wake===null)continue;
+    const dur=sleepDur(bed,wake),lo=Math.floor(dur/30)*30;
+    const bin=bins.get(lo)||{lo,n:0,q:0};bin.n++;bin.q+=r.quality;bins.set(lo,bin);
+    const mid=(bed+dur/2)%1440,day=new Date(k+"T00:00:00").getDay();
+    (day===0||day===6?weekendMid:weekdayMid).push(mid);
+    if(r.quality>=4){const c=Math.round(dur/CYCLE);
+      if(c>=3&&c<=6){const per=dur/c;if(per>=70&&per<=110)cycleSamples.push(per)}}
+  }
+  let best=null;
+  if(keys.length>=5)for(const bin of bins.values()){
+    if(bin.n<2)continue;
+    const cand={lo:bin.lo,hi:bin.lo+30,n:bin.n,avgQ:bin.q/bin.n};
+    if(!best||cand.avgQ>best.avgQ+1e-9||(Math.abs(cand.avgQ-best.avgQ)<1e-9&&cand.n>best.n))best=cand;
+  }
+  let cycleEst=null;
+  if(cycleSamples.length>=4){
+    const sorted=[...cycleSamples].sort((a,b)=>a-b),m=Math.floor(sorted.length/2);
+    cycleEst=Math.round(sorted.length%2?sorted[m]:(sorted[m-1]+sorted[m])/2);
+  }
+  const wm=circMean(weekdayMid),em=circMean(weekendMid);
+  const jetlag=(wm!==null&&em!==null&&weekdayMid.length>=2&&weekendMid.length>=1)
+    ?{weekdayMid:wm,weekendMid:em,diff:Math.round(circDiff(wm,em)),nw:weekdayMid.length,ne:weekendMid.length}:null;
+  return {count:keys.length,best,cycleEst,jetlag};
+}
+function renderWave(){
+  const a=analyzeRecords(state.records),box=$("waveNote");
+  let title="あなたの波",body="",hint="";
+  if(a.best){
+    body="目覚めが良かったのは "+fmtDur(a.best.lo)+"〜"+fmtDur(a.best.hi)+" の眠り（"+a.best.n+"件、目覚め平均 "+a.best.avgQ.toFixed(1)+"/5）。今夜の候補では、この長さに近い波に印を付けます。";
+  }else{
+    body="記録が5件たまると、目覚めの良かった睡眠の長さから「あなたの波」を読み取ります（いま "+a.count+"件）。";
+  }
+  if(a.cycleEst)body+=" 目覚め4以上の眠りからは、1波あたり約"+a.cycleEst+"分と推定できます。";
+  if(a.jetlag){
+    body+=" 眠りの真ん中は平日 "+fmtMin(Math.round(a.jetlag.weekdayMid))+"、休日 "+fmtMin(Math.round(a.jetlag.weekendMid))+" で、ずれは約"+a.jetlag.diff+"分です。";
+    if(a.jetlag.diff>=60)hint="ずれが1時間以上あります。週末の寝だめ（社会的時差ぼけ）が月曜の目覚めを重くしているかもしれません。起きる時刻だけでもそろえると軽くなります。";
+  }
+  box.innerHTML="";
+  const h=document.createElement("h3");h.textContent=title;
+  const p=document.createElement("p");p.textContent=body;
+  box.append(h,p);
+  if(hint){const q=document.createElement("p");q.className="hint";q.textContent=hint;box.appendChild(q)}
 }
 function renderRecords(){
   const keys=Object.keys(state.records).sort();
@@ -376,6 +439,7 @@ function renderRecords(){
     (next?"。あと "+(next[0]-total)+"日で「"+next[1]+"」になります。":"。最高位です。");
   const from=cur[0],to=next?next[0]:cur[0];
   $("rankFill").style.width=(next?Math.min(100,(total-from)/(to-from)*100):100)+"%";
+  renderWave();renderCands();
 }
 function renderQuality(){
   const box=$("qBtns");box.innerHTML="";
